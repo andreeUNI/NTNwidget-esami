@@ -40,6 +40,7 @@ Esce con codice 1 se anche una sola materia non si legge: in quel caso l'Action
 NON pubblica e resta online l'ultima versione buona.
 Il token non viene mai stampato.
 """
+"""Genera i dati statici del widget per GitHub Pages."""
 import datetime
 import json
 import os
@@ -51,35 +52,33 @@ import unicodedata
 
 import requests
 
-try:  # facoltativo: serve solo per provare in locale con un .env
+try:
     from dotenv import load_dotenv
     if os.environ.get("ENV_FILE"):
         load_dotenv(os.environ["ENV_FILE"])
 except ImportError:
     pass
 
-# ---- Configurazione (tieni allineati i nomi delle proprieta' con server.py) ----
+# ---- Configurazione ----
 NOTION_VERSION = os.environ.get("NOTION_VERSION") or "2022-06-28"
-PROP_ESAME = "Data Esame Next"      # tipo date
+PROP_ESAME = "Data Esame Next"      # tipo date (o formula date)
 PROP_INIZIO = "Inizio studio"       # tipo date, opzionale
 PROP_COLORE = "HEX Color"           # testo con un esadecimale (es. #A4E7D6)
-PROP_ESAME2 = "Data Esame Next 2"        # tipo date, opzionale: 2° appello
-PROP_ITINERE1 = "Data Itinere 1"         # tipo date, opzionale
-PROP_ITINERE2 = "Data Itinere 2"         # tipo date, opzionale
+PROP_ESAME2 = "Data Esame Next 2"   # tipo date, opzionale: 2° appello
+PROP_ITINERE1 = "Data Itinere 1"    # tipo date, opzionale
+PROP_ITINERE2 = "Data Itinere 2"    # tipo date, opzionale
 PROP_CONSEGUITA = "Conseguita"      # checkbox (o formula booleana), opzionale
 PROP_ANNO = "Anno"                  # numero/select/testo con 1, 2 o 3, opzionale
+PROP_TAGS = "Tags"                  # multi_select (es. "Anno 2 -Semestre 1"), opzionale
 
-# Calendari per anno: l'anno 1 inizia a ottobre di ANNO_INIZIO_CORSO (variabile d'ambiente)
 ANNO_INIZIO_CORSO_DEFAULT = 2025
 MESE_INIZIO_AA = 10
-# True: il calendario N recupera solo le non conseguite dell'anno N-1;
-# False: recupera le non conseguite di tutti gli anni < N.
 RECUPERO_SOLO_ANNO_PRECEDENTE = True
 
 NOTION_API = "https://api.notion.com/v1"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 OUT_DIR = os.path.join(BASE_DIR, "site")
-PAUSA_TRA_RICHIESTE = 0.4   # secondi: resta sotto i ~3 richieste/s di Notion
+PAUSA_TRA_RICHIESTE = 0.4
 TENTATIVI = 4
 
 COLORI_NOTION = ("default", "gray", "brown", "orange", "yellow",
@@ -89,10 +88,12 @@ PAGE_ID_RE = re.compile(r"[0-9a-fA-F]{8}(-?[0-9a-fA-F]{4}){3}-?[0-9a-fA-F]{12}")
 DATA_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 HEX_RE = re.compile(r"#?([0-9a-fA-F]{6}|[0-9a-fA-F]{3})")
 HEX_IN_TESTO_RE = re.compile(r"#([0-9a-fA-F]{6})(?![0-9a-fA-F])")
-ANNO_RE = re.compile(r"(?<!\d)[1-3](?!\d)")   # prima cifra 1, 2 o 3 non attaccata ad altre cifre
+ANNO_RE = re.compile(r"(?<!\d)[1-3](?!\d)")
+ANNO_TAG_RE = re.compile(r"anno\s*[-:]?\s*([1-3])(?!\d)", re.IGNORECASE)
+SEMESTRE_RE = re.compile(r"sem(?:estre)?\.?\s*[-:]?\s*([12])(?!\d)", re.IGNORECASE)
 
 
-# ---- Lettura delle proprieta' (stesse regole di server.py) ----
+# ---- Lettura delle proprieta' ----
 def _solo_data(valore):
     if not isinstance(valore, str):
         return None
@@ -107,12 +108,18 @@ def _solo_data(valore):
 
 
 def _data_da_prop(prop):
-    if not isinstance(prop, dict) or prop.get("type") != "date":
+    if not isinstance(prop, dict):
         return None
-    d = prop.get("date")
-    if not isinstance(d, dict):
-        return None
-    return _solo_data(d.get("start"))
+    tipo = prop.get("type")
+    if tipo == "date":
+        d = prop.get("date")
+        return _solo_data(d.get("start")) if isinstance(d, dict) else None
+    if tipo == "formula":
+        f = prop.get("formula")
+        if isinstance(f, dict) and f.get("type") == "date":
+            d = f.get("date")
+            return _solo_data(d.get("start")) if isinstance(d, dict) else None
+    return None
 
 
 def _hex_valido(testo):
@@ -209,7 +216,7 @@ def _anno_da_testo(testo):
 def _anno_da_numero(n):
     if isinstance(n, bool) or not isinstance(n, (int, float)):
         return None
-    if isinstance(n, float) and not n.is_integer():   # esclude anche nan e inf
+    if isinstance(n, float) and not n.is_integer():
         return None
     n = int(n)
     return n if 1 <= n <= 3 else None
@@ -242,10 +249,49 @@ def anno_da_prop(prop):
     return None
 
 
+def _testi_da_tags(prop):
+    if not isinstance(prop, dict):
+        return []
+    tipo = prop.get("type")
+    if tipo == "multi_select":
+        return [x.get("name", "") for x in (prop.get("multi_select") or [])
+                if isinstance(x, dict) and isinstance(x.get("name"), str)]
+    if tipo == "select":
+        sel = prop.get("select")
+        return [sel["name"]] if isinstance(sel, dict) and isinstance(sel.get("name"), str) else []
+    if tipo == "rich_text":
+        testo = "".join(t.get("plain_text", "") for t in (prop.get("rich_text") or []) if isinstance(t, dict))
+        return [testo] if testo else []
+    return []
+
+
+def semestri_da_prop(prop):
+    """Lista ordinata dei semestri trovati in Tags: [], [1], [2] oppure [1, 2] (annuale)."""
+    trovati = set()
+    for testo in _testi_da_tags(prop):
+        for m in SEMESTRE_RE.finditer(testo):
+            trovati.add(int(m.group(1)))
+        if re.search(r"\bannual[ei]\b", testo, re.IGNORECASE):
+            trovati.update((1, 2))
+    return sorted(trovati)
+
+
+def _anno_da_tags(prop):
+    """Estrae l'anno (1..3) dai Tags come ripiego se la proprieta' Anno e' vuota."""
+    for testo in _testi_da_tags(prop):
+        m = ANNO_TAG_RE.search(testo)
+        if m:
+            return int(m.group(1))
+    return None
+
+
 def estrai(slug, page, aggiornato, anno_ripiego=None):
     props = page.get("properties") or {}
+    prop_tags = _prop(props, PROP_TAGS)
     anno = anno_da_prop(_prop(props, PROP_ANNO))
-    if anno is None:   # priorita': Notion, poi materie.json, poi nessun anno
+    if anno is None:   # priorita': Notion Anno, poi Tags, poi materie.json
+        anno = _anno_da_tags(prop_tags)
+    if anno is None:
         anno = anno_ripiego if _anno_valido(anno_ripiego) else None
     return {
         "slug": slug,
@@ -258,13 +304,13 @@ def estrai(slug, page, aggiornato, anno_ripiego=None):
         "colore": _colore_da_prop(_prop(props, PROP_COLORE)),
         "conseguita": conseguita_da_prop(_prop(props, PROP_CONSEGUITA)),
         "anno": anno,
+        "semestri": semestri_da_prop(prop_tags),
         "aggiornato": aggiornato,
     }
 
 
 # ---- Calendari per anno (funzioni pure) ----
 def leggi_anno_inizio_corso(valore):
-    """Valida il valore di ANNO_INIZIO_CORSO (stringa o None): vuoto -> default; fuori 2000..2100 -> esce."""
     if valore is None or not str(valore).strip():
         return ANNO_INIZIO_CORSO_DEFAULT
     testo = str(valore).strip()
@@ -274,8 +320,6 @@ def leggi_anno_inizio_corso(valore):
 
 
 def finestra_anno(n, anno_inizio):
-    """Finestra del calendario dell'anno n (1..3): dal 1 ottobre di anno_inizio+n-1
-    al 30 settembre di anno_inizio+n+1, estremi inclusi (due anni accademici)."""
     if n not in (1, 2, 3):
         raise ValueError("n deve essere 1, 2 o 3")
     da = datetime.date(anno_inizio + n - 1, MESE_INIZIO_AA, 1)
@@ -283,9 +327,29 @@ def finestra_anno(n, anno_inizio):
     return {"da": da.isoformat(), "a": a.isoformat()}
 
 
+def _ha_data_in_intervallo(m, da_iso, a_iso):
+    for k in ("esame", "esame2", "itinere1", "itinere2"):
+        v = m.get(k)
+        if isinstance(v, str) and da_iso <= v <= a_iso:
+            return True
+    return False
+
+
+def _rango_semestre(m):
+    s = tuple(sorted(set(m.get("semestri") or ())))
+    if s == (1,):
+        return 0      # 1° semestre
+    if s == (1, 2):
+        return 1      # annuale (1° e 2° semestre)
+    if s == (2,):
+        return 2      # 2° semestre
+    return 3          # senza tag semestre
+
+
 def costruisci_aggregati(materie, aggiornato, anno_inizio, recupero_solo_anno_precedente=None):
-    """Da una lista di dict (output di estrai) costruisce {1: ..., 2: ..., 3: ...}, lo schema di anno-N.json.
-    Prima le materie dell'anno, poi quelle di recupero; in ogni gruppo per nome (casefold) e poi slug."""
+    """Costruisce {1: ..., 2: ..., 3: ...} per anno-N.json.
+    Materie correnti ordinate per semestre (1° -> Annuali -> 2° -> senza tag) e nome;
+    materie di recupero ordinate per nome (incluse quelle conseguite con data nell'anno N)."""
     if recupero_solo_anno_precedente is None:
         recupero_solo_anno_precedente = RECUPERO_SOLO_ANNO_PRECEDENTE
 
@@ -296,6 +360,7 @@ def costruisci_aggregati(materie, aggiornato, anno_inizio, recupero_solo_anno_pr
             "colore": m.get("colore") or "default",
             "conseguita": bool(m.get("conseguita")),
             "anno": m["anno"],
+            "semestri": list(m.get("semestri") or []),
             "recupero": recupero,
             "esame": m.get("esame"),
             "esame2": m.get("esame2"),
@@ -303,11 +368,16 @@ def costruisci_aggregati(materie, aggiornato, anno_inizio, recupero_solo_anno_pr
             "itinere2": m.get("itinere2"),
         }
 
-    def ordine(m):
+    def ordine_correnti(m):
+        return (_rango_semestre(m), (m.get("nome") or "").casefold(), m["slug"])
+
+    def ordine_recupero(m):
         return ((m.get("nome") or "").casefold(), m["slug"])
 
     risultato = {}
     for n in (1, 2, 3):
+        da_vis = datetime.date(anno_inizio + n - 1, MESE_INIZIO_AA, 1).isoformat()
+        a_vis = (datetime.date(anno_inizio + n, MESE_INIZIO_AA, 1) - datetime.timedelta(days=1)).isoformat()
         dell_anno, da_recuperare = [], []
         for m in materie:
             a = m.get("anno")
@@ -315,15 +385,18 @@ def costruisci_aggregati(materie, aggiornato, anno_inizio, recupero_solo_anno_pr
                 continue
             if a == n:
                 dell_anno.append(m)
-            elif a < n and not m.get("conseguita"):
-                if not recupero_solo_anno_precedente or a == n - 1:
+            elif a < n:
+                if not m.get("conseguita"):
+                    if not recupero_solo_anno_precedente or a == n - 1:
+                        da_recuperare.append(m)
+                elif _ha_data_in_intervallo(m, da_vis, a_vis):
                     da_recuperare.append(m)
         risultato[n] = {
             "anno": n,
             "aggiornato": aggiornato,
             "finestra": finestra_anno(n, anno_inizio),
-            "materie": ([voce(m, False) for m in sorted(dell_anno, key=ordine)]
-                        + [voce(m, True) for m in sorted(da_recuperare, key=ordine)]),
+            "materie": ([voce(m, False) for m in sorted(dell_anno, key=ordine_correnti)]
+                        + [voce(m, True) for m in sorted(da_recuperare, key=ordine_recupero)]),
         }
     return risultato
 
@@ -341,7 +414,7 @@ def scarica_pagina(page_id, token):
         try:
             r = requests.get(url, headers=headers, timeout=20)
         except requests.RequestException as e:
-            ultimo = type(e).__name__          # solo il tipo: niente dettagli che potrebbero contenere URL
+            ultimo = type(e).__name__
             time.sleep(2 * (tentativo + 1))
             continue
         if r.status_code == 429 or r.status_code >= 500:
@@ -392,7 +465,7 @@ def carica_materie():
             sys.exit(f"ERRORE: slug non valido in {origine}: {slug!r} (ammessi a-z, 0-9 e '-')")
         if not isinstance(pid, str) or not PAGE_ID_RE.fullmatch(pid.strip()):
             sys.exit(f"ERRORE: page_id non valido per la materia {slug!r}")
-        anno = cfg.get("anno")   # facoltativo: ripiego se Notion non fornisce l'anno
+        anno = cfg.get("anno")
         if anno is not None and not _anno_valido(anno):
             sys.exit(f"ERRORE: anno non valido per la materia {slug!r} in {origine} (atteso 1, 2 o 3)")
         pulite[slug] = {"page_id": pid.strip(), "anno": anno}
@@ -404,7 +477,7 @@ def main():
     if not token:
         sys.exit("ERRORE: variabile NOTION_TOKEN non definita")
     materie = carica_materie()
-    anno_inizio = leggi_anno_inizio_corso(os.environ.get("ANNO_INIZIO_CORSO"))   # prima di toccare site/
+    anno_inizio = leggi_anno_inizio_corso(os.environ.get("ANNO_INIZIO_CORSO"))
 
     dati_dir = os.path.join(OUT_DIR, "data")
     if os.path.isdir(OUT_DIR):
@@ -427,7 +500,7 @@ def main():
             json.dump(dati, f, ensure_ascii=False, separators=(",", ":"))
         lette.append(dati)
         n_date = sum(1 for k in ("esame", "esame2", "itinere1", "itinere2", "inizio") if dati[k])
-        print(f"ok      {slug}: esame={dati['esame']} colore={dati['colore']} anno={dati['anno']} date={n_date}")
+        print(f"ok      {slug}: esame={dati['esame']} colore={dati['colore']} anno={dati['anno']} sem={dati['semestri']} conseguita={dati['conseguita']} date={n_date}")
 
     widget = os.path.join(BASE_DIR, "widget.html")
     if not os.path.exists(widget):
@@ -438,7 +511,6 @@ def main():
         sys.exit(f"\nNon pubblico: {len(falliti)} materia/e non lette ({', '.join(falliti)}). "
                  "Resta online l'ultima versione buona.")
 
-    # Aggregati per anno: dalle stesse pagine gia' lette, scritti sempre tutti e tre
     for n, aggregato in costruisci_aggregati(lette, aggiornato, anno_inizio).items():
         with open(os.path.join(dati_dir, f"anno-{n}.json"), "w", encoding="utf-8") as f:
             json.dump(aggregato, f, ensure_ascii=False, separators=(",", ":"))
