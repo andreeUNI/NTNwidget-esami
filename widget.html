@@ -865,13 +865,13 @@ body {
 .dot.ev.esame { background: var(--sh), var(--pie); border-color: var(--ct); }
 .dot.ev.itinere::before { background: var(--ct); }
 .dot.ev.itinere::after { background: var(--sh), var(--pie); }
-/* Evento passato: attenuato e desaturato; materia conseguita: ancora più attenuato (nel calendario non si barra) */
-.dot.ev.att { opacity: .85; filter: saturate(.5); }
-.dot.ev.conseg { opacity: .72; filter: saturate(.3); }
-.dot.ev.att.conseg { opacity: .68; filter: saturate(.2); }
-.dot.ev.itinere.att { filter: saturate(.5) drop-shadow(0 calc(1.5px * var(--k)) calc(1.5px * var(--k)) rgba(0, 0, 0, 0.25)); }
-.dot.ev.itinere.conseg { filter: saturate(.3) drop-shadow(0 calc(1.5px * var(--k)) calc(1.5px * var(--k)) rgba(0, 0, 0, 0.25)); }
-.dot.ev.itinere.att.conseg { filter: saturate(.25) drop-shadow(0 calc(1.5px * var(--k)) calc(1.5px * var(--k)) rgba(0, 0, 0, 0.25)); }
+/* Evento passato/conseguito: resta ben visibile e colorato, solo leggermente più tenue */
+.dot.ev.att { opacity: .92; filter: saturate(.82); }
+.dot.ev.conseg { opacity: .88; filter: saturate(.78); }
+.dot.ev.att.conseg { opacity: .85; filter: saturate(.72); }
+.dot.ev.itinere.att { filter: saturate(.82) drop-shadow(0 calc(1.5px * var(--k)) calc(1.5px * var(--k)) rgba(0, 0, 0, 0.25)); }
+.dot.ev.itinere.conseg { filter: saturate(.78) drop-shadow(0 calc(1.5px * var(--k)) calc(1.5px * var(--k)) rgba(0, 0, 0, 0.25)); }
+.dot.ev.itinere.att.conseg { filter: saturate(.72) drop-shadow(0 calc(1.5px * var(--k)) calc(1.5px * var(--k)) rgba(0, 0, 0, 0.25)); }
 /* Interazione: l'area di tocco non supera la cella (diametro + gap). Il rombo usa il ::after già definito sopra;
    il triangolo ha già ::before/::after occupati, quindi usa un elemento .hit. */
 .dot.ev { -webkit-tap-highlight-color: transparent; }
@@ -932,6 +932,48 @@ body {
 .cal-ok { flex: none; font-weight: 700; }
 .cal-voce.conseg { opacity: .85; }
 .cal-voce.conseg .cal-nome { text-decoration: line-through; }
+/* Materie correnti: nome e spunta nel colore della materia (bilanciato per leggibilità in chiaro e scuro) */
+.cal-voce.colorata .cal-nome,
+.cal-voce.colorata .cal-ok {
+  color: color-mix(in srgb, var(--col-mat) 82%, var(--text));
+  font-weight: 600;
+}
+@media (prefers-color-scheme: dark) {
+  .cal-voce.colorata .cal-nome,
+  .cal-voce.colorata .cal-ok {
+    color: color-mix(in srgb, var(--col-mat) 88%, #FFFFFF);
+  }
+}
+/* Raggruppamento per semestre (1° Sem / Annuali / 2° Sem) */
+.cal-sem-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: .3em .95em;
+  min-width: 0;
+}
+.cal-sem {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: .4em;
+  min-width: 0;
+}
+.cal-sem .cal-voci { flex-wrap: wrap; }
+.cal-sem-et {
+  flex: none;
+  padding: .12em .5em;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+  font-size: .78em;
+  font-weight: 700;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: var(--soft);
+  white-space: nowrap;
+}
 .cal-camp {
   --dp: var(--sw);
   --gp: .25em;
@@ -2371,11 +2413,23 @@ function seleziona(ms) {
   aggiornaSelezione();
 }
 
+const RANGO_SEM = { s1: 0, ann: 1, s2: 2, alt: 3 };
+function chiaveSemestre(x) {
+  const s = Array.isArray(x && x.semestri) ? x.semestri : [];
+  const ha1 = s.includes(1), ha2 = s.includes(2);
+  if (ha1 && ha2) return "ann";
+  if (ha1) return "s1";
+  if (ha2) return "s2";
+  return "alt";
+}
+
 function legendaAnno(princ, recu, hex, vv) {
   const L = el("div", "cal-legenda"), g = el("div", "cal-gruppi");
-  const voce = x => {
+  const voce = (x, coloraNome) => {
     const nome = (typeof x.nome === "string" && x.nome) || x.slug, cons = x.conseguita === true;
-    const li = el("li", "cal-voce" + (cons ? " conseg" : "")), n = el("span", "cal-nome", nome);
+    const li = el("li", "cal-voce" + (cons ? " conseg" : "") + (coloraNome ? " colorata" : ""));
+    const n = el("span", "cal-nome", nome);
+    if (coloraNome) li.style.setProperty("--col-mat", hex[x.slug]);
     li.title = nome + (cons ? " (conseguita)" : "");
     li.setAttribute("aria-label", li.title);
     if (cons) n.append(el("span", "sr", " (conseguita)"));
@@ -2384,11 +2438,36 @@ function legendaAnno(princ, recu, hex, vv) {
     li.append(n);
     return li;
   };
-  const lista = (voci, tit) => { const ul = el("ul", "cal-voci"); ul.setAttribute("aria-label", tit); voci.forEach(x => ul.append(voce(x))); return ul; };
-  if (princ.length) g.append(lista(princ, "Materie · Anno " + ca.anno));
+  const lista = (voci, tit, coloraNome) => {
+    const ul = el("ul", "cal-voci");
+    ul.setAttribute("aria-label", tit);
+    voci.forEach(x => ul.append(voce(x, coloraNome)));
+    return ul;
+  };
+  if (princ.length) {
+    const gruppiSem = [
+      ["s1", "1° Sem"],
+      ["ann", "Annuali"],
+      ["s2", "2° Sem"],
+      ["alt", ""]
+    ].map(([k, et]) => ({ k, et, voci: princ.filter(x => chiaveSemestre(x) === k) }))
+     .filter(gr => gr.voci.length);
+    if (gruppiSem.some(gr => gr.k !== "alt")) {
+      const wrap = el("div", "cal-sem-wrap");
+      gruppiSem.forEach(gr => {
+        const sec = el("div", "cal-sem");
+        if (gr.et) sec.append(el("span", "cal-sem-et", gr.et));
+        sec.append(lista(gr.voci, (gr.et || "Altre materie") + " · Anno " + ca.anno, true));
+        wrap.append(sec);
+      });
+      g.append(wrap);
+    } else {
+      g.append(lista(princ, "Materie · Anno " + ca.anno, true));
+    }
+  }
   if (recu.length) {
     const r = el("div", "cal-rec");
-    r.append(el("span", "cal-rec-et", "Da recuperare"), lista(recu, "Da recuperare · Anno " + (ca.anno - 1)));
+    r.append(el("span", "cal-rec-et", "Da recuperare"), lista(recu, "Da recuperare · Anno " + (ca.anno - 1), false));
     g.append(r);
   }
   L.append(g);
@@ -2399,17 +2478,27 @@ function legendaAnno(princ, recu, hex, vv) {
     k.append(w, t);
     key.append(k);
   });
-  L.prepend(key); // la chiave appello/itinere diventa la prima riga, sopra le materie normali
+  L.prepend(key);
   return L;
 }
 
 function disegnaAnno() {
   const oggi = oggiUTC(), d = st.grezzo, mesi = mesiPeriodo(d.finestra.da);
-  if (mesi.length) { const u = mesi[mesi.length - 1]; mesi.push({ anno: u.anno, mese: 8, chiave: u.anno + "-09" }); } // + settembre (senza agosto)
+  if (mesi.length) {
+    const u = mesi[mesi.length - 1];
+    const agoDa = u.anno + "-08-01", agoA = u.anno + "-08-31";
+    const haAgosto = d.materie.some(x => x && [x.esame, x.esame2, x.itinere1, x.itinere2].some(s => typeof s === "string" && s >= agoDa && s <= agoA));
+    if (haAgosto) mesi.push({ anno: u.anno, mese: 7, chiave: u.anno + "-08" });
+    mesi.push({ anno: u.anno, mese: 8, chiave: u.anno + "-09" });
+  }
   const est = estremiMesi(mesi);
   const mat = d.materie.filter(x => x && typeof x.slug === "string");
   const rec = x => ca.anno > 1 && x.recupero === true;
-  const princ = mat.filter(x => !rec(x)), recu = mat.filter(rec), ord = princ.concat(recu), hex = {};
+  const princ = mat.filter(x => !rec(x)).sort((a, b) =>
+    (RANGO_SEM[chiaveSemestre(a)] - RANGO_SEM[chiaveSemestre(b)]) ||
+    ((a.nome || a.slug).localeCompare(b.nome || b.slug, "it", { sensitivity: "base" }))
+  );
+  const recu = mat.filter(rec), ord = princ.concat(recu), hex = {};
   ord.forEach(x => { hex[x.slug] = risolviColore(x.colore, mq.matches); });
   const vv = assegnaVarianti(ord.map(x => ({ slug: x.slug, hex: hex[x.slug] })));
   const ev = eventiPerGiorno(ord, est.da, est.a);
@@ -2418,7 +2507,7 @@ function disegnaAnno() {
   box.setAttribute("aria-label", "Calendario anno " + ca.anno);
   const S = strutturaAnno();
   sa.ev = ev; sa.testa = S.testa; sa.periodo = intervalloFinestra(est.da, est.a);
-  if (sa.sel !== null && !ev.has(sa.sel)) sa.sel = null; // i dati possono essere cambiati
+  if (sa.sel !== null && !ev.has(sa.sel)) sa.sel = null;
 
   mesi.forEach(m => {
     const nome = MESI_LUNGHI[m.mese], blocco = el("div", "cal-mese"), lab = nascosto(el("div", "cal-mlab", nome + " " + m.anno));
@@ -2461,7 +2550,7 @@ function disegnaAnno() {
     S.mesi.append(blocco);
   });
   aggiornaTesta();
-  if (ord.length) box.append(legendaAnno(princ, recu, hex, vv)); // JSON vuoto: calendario senza legenda
+  if (ord.length) box.append(legendaAnno(princ, recu, hex, vv));
   if (st.nota) box.append(el("p", "nota", "dati non aggiornati"));
 }
 
